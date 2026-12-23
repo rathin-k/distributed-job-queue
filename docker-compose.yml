@@ -40,5 +40,18 @@ services:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
 
+  # Run with: docker compose run --rm test
+  # Uses a separate database (jobs_test) and Redis db 1, so dev data is safe.
+  test:
+    build: .
+    profiles: ["test"]
+    command: python -m pytest -v
+    environment:
+      DATABASE_URL: postgresql+psycopg2://jobs:jobs@postgres:5432/jobs_test
+      REDIS_URL: redis://redis:6379/1
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+
 volumes:
   pgdata:
