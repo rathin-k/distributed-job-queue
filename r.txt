@@ -1,0 +1,8 @@
+PS E:\jobqueue> docker compose logs -f worker
+worker-1  | 2026-12-25 09:11:56,953 worker worker started (lease 10s)
+worker-2  | 2026-12-25 09:11:56,953 worker worker started (lease 10s)
+worker-2  | 2026-12-25 09:12:20,476 worker running 4e0849c6-4a66-4d59-956c-9cdf3e55c5d7 (sleep_demo), attempt 1
+worker-2 exited with code 137
+worker-1  | 2026-12-25 09:12:51,206 worker requeued 1 expired job(s): ['4e0849c6-4a66-4d59-956c-9cdf3e55c5d7']
+worker-1  | 2026-12-25 09:12:51,216 worker running 4e0849c6-4a66-4d59-956c-9cdf3e55c5d7 (sleep_demo), attempt 2
+worker-1  | 2026-12-25 09:13:51,220 worker 4e0849c6-4a66-4d59-956c-9cdf3e55c5d7 -> succeeded

@@ -24,6 +24,13 @@ def resize_image(payload: dict) -> dict:
     return {"resized": payload.get("file"), "size": payload.get("size", "800x600")}
 
 
+@task("sleep_demo")
+def sleep_demo(payload: dict) -> dict:
+    seconds = payload.get("seconds", 20)
+    time.sleep(seconds)  # long job, used to demo worker crashes
+    return {"slept": seconds}
+
+
 @task("fail_demo")
 def fail_demo(payload: dict) -> dict:
     raise RuntimeError("boom")  # for testing the failure path

@@ -2,18 +2,15 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-import redis
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.config import QUEUE_KEY, REDIS_URL
 from app.db import Base, engine, get_db
 from app.models import Job
+from app.redis_queue import enqueue, r
 from app.schemas import JobCreate, JobOut
 from app.tasks import TASKS
-
-r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 
 
 @asynccontextmanager
@@ -48,8 +45,8 @@ def submit_job(body: JobCreate, db: Session = Depends(get_db)):
 
     # 2. then enqueue only the id; payload lives in Postgres.
     # Known gap: if this push fails, the job stays 'queued' but is never
-    # picked up. Week 2 adds a reconciler to fix it.
-    r.lpush(QUEUE_KEY, job.id)
+    # picked up. A reconciler (later this week) fixes it.
+    enqueue(job.id)
     return job
 
 

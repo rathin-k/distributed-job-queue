@@ -36,6 +36,8 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://jobs:jobs@postgres:5432/jobs
       REDIS_URL: redis://redis:6379/0
+      LEASE_SECONDS: "10"   # short on purpose so crash recovery is quick to see
+      REAP_INTERVAL: "2"
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
