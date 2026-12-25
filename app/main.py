@@ -2,9 +2,9 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import DEAD_KEY
@@ -14,10 +14,13 @@ from app.redis_queue import enqueue, r
 from app.schemas import JobCreate, JobOut
 from app.tasks import TASKS
 
+MAX_KEY_LENGTH = 128
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Alembic migrations replace create_all later in the project.
+    # (create_all only creates missing tables; it never alters existing ones.)
     for _ in range(10):
         try:
             Base.metadata.create_all(engine)
@@ -36,18 +39,59 @@ def health():
     return {"status": "ok"}
 
 
+def _find_by_key(db: Session, key: str) -> Job | None:
+    return db.scalar(select(Job).where(Job.idempotency_key == key))
+
+
+def _replay(existing: Job, body: JobCreate, response: Response) -> Job:
+    """Same key seen before: return the original job instead of a new one."""
+    if existing.type != body.type or existing.payload != body.payload:
+        raise HTTPException(
+            409, "Idempotency-Key was already used with a different request"
+        )
+    response.status_code = 200  # 200 (not 202) signals "nothing new was created"
+    response.headers["Idempotent-Replayed"] = "true"
+    return existing
+
+
 @app.post("/jobs", response_model=JobOut, status_code=202)
-def submit_job(body: JobCreate, db: Session = Depends(get_db)):
+def submit_job(
+    body: JobCreate,
+    response: Response,
+    db: Session = Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
     if body.type not in TASKS:
         raise HTTPException(400, f"unknown job type: {body.type}")
+    if idempotency_key is not None and not (0 < len(idempotency_key) <= MAX_KEY_LENGTH):
+        raise HTTPException(400, f"Idempotency-Key must be 1-{MAX_KEY_LENGTH} characters")
 
-    job = Job(id=str(uuid.uuid4()), type=body.type, payload=body.payload)
+    if idempotency_key is not None:
+        existing = _find_by_key(db, idempotency_key)
+        if existing is not None:
+            return _replay(existing, body, response)
+
+    job = Job(
+        id=str(uuid.uuid4()),
+        type=body.type,
+        payload=body.payload,
+        idempotency_key=idempotency_key,
+    )
     db.add(job)
-    db.commit()  # 1. durable record first
+    try:
+        db.commit()  # 1. durable record first
+    except IntegrityError:
+        # Two requests with the same key raced past the check above and the
+        # database's unique constraint stopped the second one. The first won.
+        db.rollback()
+        existing = _find_by_key(db, idempotency_key) if idempotency_key else None
+        if existing is None:
+            raise
+        return _replay(existing, body, response)
 
     # 2. then enqueue only the id; payload lives in Postgres.
     # Known gap: if this push fails, the job stays 'queued' but is never
-    # picked up. A reconciler (later this week) fixes it.
+    # picked up. A reconciler fixes that.
     enqueue(job.id)
     return job
 

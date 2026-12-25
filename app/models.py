@@ -16,6 +16,11 @@ class Job(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     type: Mapped[str] = mapped_column(String(64), index=True)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Client-supplied key; the unique constraint makes duplicates impossible.
+    # NULLs are allowed many times, so jobs without a key are unaffected.
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), unique=True, nullable=True
+    )
     # queued | running | retrying | succeeded | dead
     status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)

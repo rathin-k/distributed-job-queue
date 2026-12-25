@@ -11,10 +11,13 @@ from app.config import (
     MAX_ATTEMPTS,
     QUEUE_KEY,
 )
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
 from app.db import SessionLocal
-from app.main import r
+from app.main import app, r
 from app.models import Job
-from app.redis_queue import claim, extend_lease, promote_due, reap_expired
+from app.redis_queue import claim, enqueue, extend_lease, promote_due, reap_expired
 from app.retry import backoff_delay
 from app.worker import run_job
 
@@ -254,3 +257,106 @@ def test_only_dead_jobs_can_be_requeued(client):
     job_id = submit(client).json()["id"]
     assert client.post(f"/jobs/{job_id}/requeue").status_code == 409
     assert client.post("/jobs/not-a-real-id/requeue").status_code == 404
+
+
+# ---- Idempotency keys ---------------------------------------------------
+
+def submit_with_key(client, key, type="send_email", payload=None):
+    return client.post(
+        "/jobs",
+        json={"type": type, "payload": payload or {"to": "a@b.com"}},
+        headers={"Idempotency-Key": key},
+    )
+
+
+def count_jobs() -> int:
+    with SessionLocal() as db:
+        return db.scalar(select(func.count()).select_from(Job))
+
+
+def test_same_key_returns_the_same_job(client):
+    first = submit_with_key(client, "order-1")
+    second = submit_with_key(client, "order-1")
+
+    assert first.status_code == 202
+    assert second.status_code == 200  # replay, nothing new created
+    assert second.headers["Idempotent-Replayed"] == "true"
+    assert second.json()["id"] == first.json()["id"]
+    assert first.json()["idempotency_key"] == "order-1"
+    assert count_jobs() == 1
+    assert r.llen(QUEUE_KEY) == 1  # queued only once
+
+
+def test_different_keys_create_different_jobs(client):
+    a = submit_with_key(client, "order-1").json()["id"]
+    b = submit_with_key(client, "order-2").json()["id"]
+    assert a != b
+    assert count_jobs() == 2
+
+
+def test_jobs_without_a_key_are_never_deduplicated(client):
+    a = submit(client).json()["id"]
+    b = submit(client).json()["id"]
+    assert a != b
+    assert count_jobs() == 2
+
+
+def test_same_key_with_different_request_is_a_conflict(client):
+    submit_with_key(client, "order-1", payload={"to": "a@b.com"})
+
+    other_payload = submit_with_key(client, "order-1", payload={"to": "x@y.com"})
+    other_type = submit_with_key(client, "order-1", type="resize_image")
+
+    assert other_payload.status_code == 409
+    assert other_type.status_code == 409
+    assert count_jobs() == 1
+
+
+def test_overlong_key_is_rejected(client):
+    assert submit_with_key(client, "k" * 129).status_code == 400
+    assert count_jobs() == 0
+
+
+def test_racing_requests_with_the_same_key_create_one_job(client):
+    n = 8
+    barrier = threading.Barrier(n)
+    responses = []
+
+    def send():
+        local = TestClient(app)
+        barrier.wait()  # fire all requests at the same moment
+        responses.append(submit_with_key(local, "race-key"))
+
+    threads = [threading.Thread(target=send) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(responses) == n
+    assert all(resp.status_code in (200, 202) for resp in responses)
+    assert len({resp.json()["id"] for resp in responses}) == 1
+    assert sum(resp.status_code == 202 for resp in responses) == 1  # one creator
+    assert count_jobs() == 1
+    assert r.llen(QUEUE_KEY) == 1
+
+
+# ---- Safe re-runs of a job ----------------------------------------------
+
+def test_rerun_of_a_finished_effect_is_skipped(client):
+    job_id = submit(client, payload={"to": "x@y.com"}).json()["id"]
+    run_one_job()
+    first = client.get(f"/jobs/{job_id}").json()
+    assert first["result"] == {"sent_to": "x@y.com"}
+
+    # Simulate a duplicate delivery: the job is put back and run again.
+    with SessionLocal() as db:
+        job = db.get(Job, job_id)
+        job.status = "queued"
+        db.commit()
+    enqueue(job_id)
+    run_one_job()
+
+    again = client.get(f"/jobs/{job_id}").json()
+    assert again["attempts"] == 2  # it did run twice...
+    assert again["result"]["skipped_duplicate"] is True  # ...but sent no 2nd email

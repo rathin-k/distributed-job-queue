@@ -16,6 +16,7 @@ class JobOut(BaseModel):
     status: str
     attempts: int
     payload: dict
+    idempotency_key: str | None = None
     result: dict | None = None
     error: str | None = None
     created_at: datetime

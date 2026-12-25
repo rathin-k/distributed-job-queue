@@ -57,7 +57,7 @@ def process(job_id: str) -> tuple[str, float]:
 
         delay = 0.0
         try:
-            job.result = TASKS[job.type](job.payload)
+            job.result = TASKS[job.type](job.payload, job.id)
             job.error = None
             job.status = "succeeded"
             outcome = "succeeded"

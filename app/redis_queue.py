@@ -89,3 +89,15 @@ def promote_due() -> list[str]:
 
 def bury(job_id: str) -> None:
     _bury(keys=[LEASES_KEY, DEAD_KEY], args=[job_id])
+
+
+# ---- Side-effect guards ---------------------------------------------------
+# A job can run twice (a slow worker loses its lease). Tasks use these to
+# avoid repeating a side effect that already happened.
+
+def was_done(job_id: str, step: str) -> bool:
+    return bool(r.exists(f"done:{job_id}:{step}"))
+
+
+def mark_done(job_id: str, step: str, ttl_seconds: int = 86400) -> None:
+    r.set(f"done:{job_id}:{step}", 1, ex=ttl_seconds)
