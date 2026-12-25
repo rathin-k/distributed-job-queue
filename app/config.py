@@ -7,7 +7,13 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
 QUEUE_KEY = "queue:default"  # list: ids waiting to run
 LEASES_KEY = "leases"  # sorted set: id -> time its lease expires
+DELAYED_KEY = "delayed"  # sorted set: id -> time it should be retried
+DEAD_KEY = "queue:dead"  # list: dead-letter queue
 
 LEASE_SECONDS = float(os.getenv("LEASE_SECONDS", "30"))
 REAP_INTERVAL = float(os.getenv("REAP_INTERVAL", "5"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "0.2"))
+
+MAX_ATTEMPTS = int(os.getenv("MAX_ATTEMPTS", "3"))
+BACKOFF_BASE = float(os.getenv("BACKOFF_BASE", "1"))  # seconds
+BACKOFF_MAX = float(os.getenv("BACKOFF_MAX", "60"))  # seconds

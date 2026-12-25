@@ -1,11 +1,21 @@
 import threading
 import time
 
-from app.config import LEASE_SECONDS, LEASES_KEY, QUEUE_KEY
+from app.config import (
+    BACKOFF_BASE,
+    BACKOFF_MAX,
+    DEAD_KEY,
+    DELAYED_KEY,
+    LEASE_SECONDS,
+    LEASES_KEY,
+    MAX_ATTEMPTS,
+    QUEUE_KEY,
+)
 from app.db import SessionLocal
 from app.main import r
 from app.models import Job
-from app.redis_queue import claim, extend_lease, reap_expired
+from app.redis_queue import claim, extend_lease, promote_due, reap_expired
+from app.retry import backoff_delay
 from app.worker import run_job
 
 
@@ -20,6 +30,22 @@ def run_one_job() -> str:
     job_id = claim()
     assert job_id is not None, "queue was empty"
     run_job(job_id)
+    return job_id
+
+
+def make_due_and_promote(job_id: str) -> None:
+    """Skip the backoff wait: pretend the retry time has arrived."""
+    r.zadd(DELAYED_KEY, {job_id: time.time() - 1})
+    assert promote_due() == [job_id]
+
+
+def make_dead_job(client) -> str:
+    """Run a failing job through every attempt until it is dead."""
+    job_id = submit(client, type="fail_demo", payload={}).json()["id"]
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        run_one_job()
+        if attempt < MAX_ATTEMPTS:
+            make_due_and_promote(job_id)
     return job_id
 
 
@@ -55,15 +81,6 @@ def test_worker_runs_job_to_success(client):
     assert job["attempts"] == 1
     assert job["result"] == {"sent_to": "x@y.com"}
     assert job["error"] is None
-
-
-def test_failing_task_is_recorded_as_failed(client):
-    job_id = submit(client, type="fail_demo", payload={}).json()["id"]
-    run_one_job()
-
-    job = client.get(f"/jobs/{job_id}").json()
-    assert job["status"] == "failed"
-    assert "boom" in job["error"]
 
 
 def test_worker_skips_job_that_already_finished(client):
@@ -160,3 +177,80 @@ def test_job_from_crashed_worker_is_recovered(client):
     job = client.get(f"/jobs/{job_id}").json()
     assert job["status"] == "succeeded"
     assert r.zscore(LEASES_KEY, job_id) is None
+
+
+# ---- Retries and dead-letter queue --------------------------------------
+
+def test_backoff_doubles_and_is_capped():
+    assert backoff_delay(1, jitter=False) == BACKOFF_BASE
+    assert backoff_delay(2, jitter=False) == BACKOFF_BASE * 2
+    assert backoff_delay(3, jitter=False) == BACKOFF_BASE * 4
+    assert backoff_delay(50, jitter=False) == BACKOFF_MAX
+
+
+def test_failed_job_is_scheduled_for_retry(client):
+    job_id = submit(client, type="fail_demo", payload={}).json()["id"]
+    run_one_job()
+
+    job = client.get(f"/jobs/{job_id}").json()
+    assert job["status"] == "retrying"
+    assert job["attempts"] == 1
+    assert "boom" in job["error"]
+    assert r.zscore(DELAYED_KEY, job_id) > time.time()  # waits in the future
+    assert r.zscore(LEASES_KEY, job_id) is None  # lease dropped
+    assert r.llen(QUEUE_KEY) == 0  # not runnable yet
+
+
+def test_retry_is_not_promoted_before_its_time(client):
+    submit(client, type="fail_demo", payload={})
+    run_one_job()
+    assert promote_due() == []
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_retry_runs_again_when_due(client):
+    job_id = submit(client, type="fail_demo", payload={}).json()["id"]
+    run_one_job()
+    make_due_and_promote(job_id)
+    run_one_job()
+
+    job = client.get(f"/jobs/{job_id}").json()
+    assert job["attempts"] == 2
+    assert job["status"] == "retrying"  # still has attempts left
+
+
+def test_job_goes_dead_after_max_attempts(client):
+    job_id = make_dead_job(client)
+
+    job = client.get(f"/jobs/{job_id}").json()
+    assert job["status"] == "dead"
+    assert job["attempts"] == MAX_ATTEMPTS
+    assert r.lrange(DEAD_KEY, 0, -1) == [job_id]
+    assert r.zscore(DELAYED_KEY, job_id) is None
+    assert r.zscore(LEASES_KEY, job_id) is None
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_dead_jobs_endpoint_lists_dead_jobs(client):
+    job_id = make_dead_job(client)
+    submit(client)  # a healthy job should not appear
+
+    dead = client.get("/dead-jobs").json()
+    assert [j["id"] for j in dead] == [job_id]
+
+
+def test_dead_job_can_be_requeued(client):
+    job_id = make_dead_job(client)
+
+    resp = client.post(f"/jobs/{job_id}/requeue")
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "queued"
+    assert resp.json()["attempts"] == 0
+    assert r.llen(DEAD_KEY) == 0
+    assert r.lrange(QUEUE_KEY, 0, -1) == [job_id]
+
+
+def test_only_dead_jobs_can_be_requeued(client):
+    job_id = submit(client).json()["id"]
+    assert client.post(f"/jobs/{job_id}/requeue").status_code == 409
+    assert client.post("/jobs/not-a-real-id/requeue").status_code == 404

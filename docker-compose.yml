@@ -38,6 +38,8 @@ services:
       REDIS_URL: redis://redis:6379/0
       LEASE_SECONDS: "10"   # short on purpose so crash recovery is quick to see
       REAP_INTERVAL: "2"
+      MAX_ATTEMPTS: "3"
+      BACKOFF_BASE: "2"     # retries wait about 2s, 4s, ... so you can watch them
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

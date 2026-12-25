@@ -6,15 +6,24 @@ import time
 import redis
 from sqlalchemy.exc import OperationalError
 
-from app.config import LEASE_SECONDS, POLL_INTERVAL, REAP_INTERVAL
+from app.config import LEASE_SECONDS, MAX_ATTEMPTS, POLL_INTERVAL, REAP_INTERVAL
 from app.db import Base, SessionLocal, engine
 from app.models import Job
-from app.redis_queue import claim, extend_lease, reap_expired, release
+from app.redis_queue import (
+    bury,
+    claim,
+    extend_lease,
+    promote_due,
+    reap_expired,
+    release,
+    schedule_retry,
+)
+from app.retry import backoff_delay
 from app.tasks import TASKS
 
 log = logging.getLogger("worker")
 running = True
-TERMINAL = {"succeeded", "failed"}
+TERMINAL = {"succeeded", "dead"}
 
 
 def stop(signum, frame):
@@ -24,30 +33,52 @@ def stop(signum, frame):
     log.info("shutdown requested")
 
 
-def process(job_id: str) -> None:
-    """Run the task and record the outcome in Postgres."""
+def process(job_id: str) -> tuple[str, float]:
+    """Run the task and record the outcome in Postgres.
+
+    Returns (outcome, retry_delay) where outcome is one of:
+    'skipped', 'succeeded', 'retry', 'dead'.
+    """
     with SessionLocal() as db:
         job = db.get(Job, job_id)
         # Redis lease is the ownership token. Postgres status can still say
         # 'running' if a previous worker died, so only skip finished jobs.
         if job is None or job.status in TERMINAL:
             log.warning("skipping %s (missing or already finished)", job_id)
-            return
+            return "skipped", 0.0
 
         job.status = "running"
         job.attempts += 1
         db.commit()
-        log.info("running %s (%s), attempt %d", job.id, job.type, job.attempts)
+        log.info(
+            "running %s (%s), attempt %d/%d",
+            job.id, job.type, job.attempts, MAX_ATTEMPTS,
+        )
 
+        delay = 0.0
         try:
             job.result = TASKS[job.type](job.payload)
             job.error = None
             job.status = "succeeded"
+            outcome = "succeeded"
         except Exception as exc:  # noqa: BLE001
             job.error = repr(exc)
-            job.status = "failed"
+            if job.attempts >= MAX_ATTEMPTS:
+                job.status = "dead"
+                outcome = "dead"
+            else:
+                job.status = "retrying"
+                outcome = "retry"
+                delay = backoff_delay(job.attempts)
         db.commit()
-        log.info("%s -> %s", job.id, job.status)
+
+        if outcome == "retry":
+            log.warning("%s failed (%s); retrying in %.1fs", job.id, job.error, delay)
+        elif outcome == "dead":
+            log.error("%s is dead after %d attempts (%s)", job.id, job.attempts, job.error)
+        else:
+            log.info("%s -> succeeded", job.id)
+        return outcome, delay
 
 
 def _heartbeat(job_id: str, done: threading.Event) -> None:
@@ -65,13 +96,20 @@ def run_job(job_id: str) -> None:
     beat = threading.Thread(target=_heartbeat, args=(job_id, done), daemon=True)
     beat.start()
     try:
-        process(job_id)
+        outcome, delay = process(job_id)
     except Exception:  # noqa: BLE001
         # Unexpected crash (e.g. Postgres down). Do NOT release the lease:
         # let it expire so the reaper puts the job back in the queue.
         log.exception("unexpected error on %s; lease left to expire", job_id)
     else:
-        release(job_id)
+        # Postgres is already updated; now hand the job to the right place
+        # in Redis. These calls also drop the lease, atomically.
+        if outcome == "retry":
+            schedule_retry(job_id, time.time() + delay)
+        elif outcome == "dead":
+            bury(job_id)
+        else:
+            release(job_id)
     finally:
         done.set()
 
@@ -89,10 +127,11 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    log.info("worker started (lease %.0fs)", LEASE_SECONDS)
+    log.info("worker started (lease %.0fs, max attempts %d)", LEASE_SECONDS, MAX_ATTEMPTS)
 
     last_reap = 0.0
     while running:
+        promote_due()  # cheap: moves retries whose wait is over
         if time.monotonic() - last_reap >= REAP_INTERVAL:
             recovered = reap_expired()
             if recovered:

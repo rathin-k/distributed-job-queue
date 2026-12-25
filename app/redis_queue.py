@@ -1,9 +1,16 @@
-"""All Redis queue operations live here: enqueue, claim, lease, reap."""
+"""All Redis queue operations live here: enqueue, claim, lease, retry, bury."""
 import time
 
 import redis
 
-from app.config import LEASE_SECONDS, LEASES_KEY, QUEUE_KEY, REDIS_URL
+from app.config import (
+    DEAD_KEY,
+    DELAYED_KEY,
+    LEASE_SECONDS,
+    LEASES_KEY,
+    QUEUE_KEY,
+    REDIS_URL,
+)
 
 r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 
@@ -16,18 +23,36 @@ redis.call('ZADD', KEYS[2], ARGV[1], id)
 return id
 """
 
-# Atomically move every expired lease back to the front of the queue.
-REAP_LUA = """
+# Move every id in a sorted set whose score (a time) has passed onto a list.
+# Used twice: expired leases -> front of queue, due retries -> back of queue.
+MOVE_DUE_LUA = """
 local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
 for _, id in ipairs(ids) do
   redis.call('ZREM', KEYS[1], id)
-  redis.call('RPUSH', KEYS[2], id)
+  redis.call('%s', KEYS[2], id)
 end
 return ids
 """
 
+# Job failed but may be retried: drop the lease and schedule it, in one step.
+RETRY_LUA = """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
+return 1
+"""
+
+# Job failed for good: drop the lease and put it in the dead-letter queue.
+BURY_LUA = """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('LPUSH', KEYS[2], ARGV[1])
+return 1
+"""
+
 _claim = r.register_script(CLAIM_LUA)
-_reap = r.register_script(REAP_LUA)
+_reap = r.register_script(MOVE_DUE_LUA % "RPUSH")
+_promote = r.register_script(MOVE_DUE_LUA % "LPUSH")
+_retry = r.register_script(RETRY_LUA)
+_bury = r.register_script(BURY_LUA)
 
 
 def enqueue(job_id: str) -> None:
@@ -51,3 +76,16 @@ def release(job_id: str) -> None:
 def reap_expired() -> list[str]:
     """Requeue jobs whose worker stopped sending heartbeats."""
     return _reap(keys=[LEASES_KEY, QUEUE_KEY], args=[time.time()])
+
+
+def schedule_retry(job_id: str, run_at: float) -> None:
+    _retry(keys=[LEASES_KEY, DELAYED_KEY], args=[job_id, run_at])
+
+
+def promote_due() -> list[str]:
+    """Move retries whose wait is over back onto the queue."""
+    return _promote(keys=[DELAYED_KEY, QUEUE_KEY], args=[time.time()])
+
+
+def bury(job_id: str) -> None:
+    _bury(keys=[LEASES_KEY, DEAD_KEY], args=[job_id])
