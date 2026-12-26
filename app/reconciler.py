@@ -9,6 +9,7 @@ from sqlalchemy import select
 
 from app.config import RECONCILE_GRACE
 from app.db import SessionLocal
+from app.metrics import RECONCILED
 from app.models import Job
 from app.redis_queue import requeue_missing
 
@@ -40,4 +41,7 @@ def reconcile(grace_seconds: float = RECONCILE_GRACE, batch: int = 500) -> list[
                 run_at = run_at.replace(tzinfo=timezone.utc)
             ts = run_at.timestamp()
         candidates.append((job_id, priority or "normal", ts))
-    return requeue_missing(candidates)
+    restored = requeue_missing(candidates)
+    if restored:
+        RECONCILED.inc(len(restored))
+    return restored

@@ -22,6 +22,8 @@ from app.config import (
     REDIS_URL,
 )
 
+from app.metrics import LEASE_RECOVERIES  # noqa: E402
+
 r = redis.Redis.from_url(REDIS_URL, decode_responses=True)
 
 # Atomically take one id off the highest-priority non-empty queue AND record a
@@ -142,7 +144,10 @@ def release(job_id: str) -> None:
 
 def reap_expired() -> list[str]:
     """Requeue jobs whose worker stopped sending heartbeats."""
-    return _reap(keys=[LEASES_KEY] + QUEUE_ORDER + [PRIORITY_KEY], args=[time.time()])
+    ids = _reap(keys=[LEASES_KEY] + QUEUE_ORDER + [PRIORITY_KEY], args=[time.time()])
+    if ids:
+        LEASE_RECOVERIES.inc(len(ids))
+    return ids
 
 
 def schedule_retry(job_id: str, run_at: float) -> None:

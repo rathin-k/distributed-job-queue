@@ -17,6 +17,8 @@ from app.config import (
 )
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
+from prometheus_client.parser import text_string_to_metric_families
 from sqlalchemy import func, select, update
 
 from app.db import SessionLocal
@@ -756,3 +758,148 @@ def test_concurrent_requests_cannot_overspend_the_bucket(client, limit):
     assert statuses.count(202) == 5  # exactly the burst, never more
     assert statuses.count(429) == n - 5
     assert count_jobs() == 5
+
+
+# ---- Metrics --------------------------------------------------------------
+
+def sample(name, **labels) -> float:
+    """Current value of one metric sample in this process (0 if not seen yet)."""
+    return REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+def scrape(client) -> dict:
+    """GET /metrics and parse it the way Prometheus would."""
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+    found = {}
+    for family in text_string_to_metric_families(resp.text):
+        for s_ in family.samples:
+            found[(s_.name, tuple(sorted(s_.labels.items())))] = s_.value
+    return found
+
+
+def test_metrics_endpoint_serves_prometheus_format(client):
+    resp = client.get("/metrics")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/plain")
+    assert "jobqueue_queue_depth" in resp.text
+
+
+def test_queue_depth_gauge_reflects_redis(client):
+    submit(client)
+    submit(client)
+    submit(client, priority="high")
+    submit(client, delay_seconds=60)
+
+    found = scrape(client)
+    depth = lambda q: found[("jobqueue_queue_depth", (("queue", q),))]  # noqa: E731
+    assert depth("normal") == 2
+    assert depth("high") == 1
+    assert depth("low") == 0
+    assert depth("delayed") == 1
+    assert depth("leased") == 0
+
+    claim()  # a worker takes the high priority job
+    found = scrape(client)
+    assert found[("jobqueue_queue_depth", (("queue", "leased"),))] == 1
+    assert found[("jobqueue_queue_depth", (("queue", "high"),))] == 0
+
+
+def test_dead_jobs_show_up_in_the_depth_gauge(client):
+    make_dead_job(client)
+    found = scrape(client)
+    assert found[("jobqueue_queue_depth", (("queue", "dead"),))] == 1
+
+
+def test_submission_counter_counts_by_priority(client):
+    before = sample("jobqueue_jobs_submitted_total", priority="high")
+    submit(client, priority="high")
+    submit(client, priority="high")
+    assert sample("jobqueue_jobs_submitted_total", priority="high") == before + 2
+
+
+def test_replayed_submission_is_not_counted_again(client):
+    before = sample("jobqueue_jobs_submitted_total", priority="normal")
+    submit_with_key(client, "metrics-1")
+    submit_with_key(client, "metrics-1")  # replay: nothing new was created
+    assert sample("jobqueue_jobs_submitted_total", priority="normal") == before + 1
+
+
+def test_rate_limited_counter_counts_429s(client, limit):
+    limit(1, 0.001)
+    before = sample("jobqueue_rate_limited_total")
+    submit_as(client, "alice")
+    submit_as(client, "alice")  # refused
+    assert sample("jobqueue_rate_limited_total") == before + 1
+
+
+def test_successful_job_records_outcome_and_duration(client):
+    done = lambda: sample(  # noqa: E731
+        "jobqueue_jobs_finished_total", type="send_email", outcome="succeeded"
+    )
+    timed = lambda: sample("jobqueue_job_duration_seconds_count", type="send_email")  # noqa: E731
+    before_done, before_timed = done(), timed()
+
+    submit(client)
+    run_one_job()
+
+    assert done() == before_done + 1
+    assert timed() == before_timed + 1
+
+
+def test_failed_attempts_are_counted_as_retry_then_dead(client):
+    count = lambda outcome: sample(  # noqa: E731
+        "jobqueue_jobs_finished_total", type="fail_demo", outcome=outcome
+    )
+    before_retry, before_dead = count("retry"), count("dead")
+
+    make_dead_job(client)  # MAX_ATTEMPTS failures
+
+    assert count("retry") == before_retry + (MAX_ATTEMPTS - 1)
+    assert count("dead") == before_dead + 1
+
+
+def test_queue_wait_is_measured_once_per_job_not_per_retry(client):
+    before = sample("jobqueue_queue_wait_seconds_count")
+    make_dead_job(client)  # runs MAX_ATTEMPTS times
+    assert sample("jobqueue_queue_wait_seconds_count") == before + 1
+
+
+def test_scheduled_job_wait_counts_from_its_run_time(client):
+    before_sum = sample("jobqueue_queue_wait_seconds_sum")
+    job_id = submit(client, delay_seconds=3600).json()["id"]
+    make_due_and_promote(job_id)  # an hour "passes"; the job is ready now
+    run_one_job()
+    waited = sample("jobqueue_queue_wait_seconds_sum") - before_sum
+    assert waited < 60  # NOT an hour: waiting for the schedule is not queueing
+
+
+def test_lease_recoveries_are_counted(client):
+    before = sample("jobqueue_expired_leases_requeued_total")
+    job_id = submit(client).json()["id"]
+    claim()
+    r.zadd(LEASES_KEY, {job_id: time.time() - 1})
+    reap_expired()
+    assert sample("jobqueue_expired_leases_requeued_total") == before + 1
+
+
+def test_reconciled_jobs_are_counted(client):
+    before = sample("jobqueue_reconciled_jobs_total")
+    submit(client)
+    r.delete(QUEUE_KEY)
+    age_jobs()
+    reconcile(grace_seconds=60)
+    assert sample("jobqueue_reconciled_jobs_total") == before + 1
+
+
+def test_http_metrics_are_labelled_by_route_not_raw_url(client):
+    job_id = submit(client).json()["id"]
+    labels = dict(method="GET", path="/jobs/{job_id}", status="200")
+    before = sample("http_requests_total", **labels)
+
+    client.get(f"/jobs/{job_id}")
+    client.get("/jobs/another-id")  # 404, same route
+
+    assert sample("http_requests_total", **labels) == before + 1
+    assert sample("http_requests_total", method="GET", path="/jobs/{job_id}", status="404") >= 1
+    assert sample("http_requests_total", method="GET", path=f"/jobs/{job_id}", status="200") == 0

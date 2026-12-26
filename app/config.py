@@ -30,3 +30,5 @@ RECONCILE_GRACE = float(os.getenv("RECONCILE_GRACE", "60"))  # ignore jobs young
 # requests, then is limited to RATE_LIMIT_PER_SECOND on average.
 RATE_LIMIT_BURST = int(os.getenv("RATE_LIMIT_BURST", "20"))
 RATE_LIMIT_PER_SECOND = float(os.getenv("RATE_LIMIT_PER_SECOND", "5"))
+
+METRICS_PORT = int(os.getenv("METRICS_PORT", "9100"))  # each worker serves /metrics here

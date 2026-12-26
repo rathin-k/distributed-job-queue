@@ -2,18 +2,22 @@ import logging
 import signal
 import threading
 import time
+from datetime import datetime, timezone
 
 import redis
+from prometheus_client import start_http_server
 from sqlalchemy.exc import OperationalError
 
 from app.config import (
     LEASE_SECONDS,
     MAX_ATTEMPTS,
+    METRICS_PORT,
     POLL_INTERVAL,
     REAP_INTERVAL,
     RECONCILE_INTERVAL,
 )
 from app.db import Base, SessionLocal, engine
+from app.metrics import JOB_DURATION, JOBS_FINISHED, QUEUE_WAIT
 from app.models import Job
 from app.reconciler import reconcile
 from app.redis_queue import (
@@ -62,7 +66,15 @@ def process(job_id: str) -> tuple[str, float]:
             job.id, job.type, job.priority, job.attempts, MAX_ATTEMPTS,
         )
 
+        if job.attempts == 1:  # waiting time is measured once, not on retries
+            ready_at = job.run_at or job.created_at
+            if ready_at.tzinfo is None:  # some databases drop the timezone
+                ready_at = ready_at.replace(tzinfo=timezone.utc)
+            waited = (datetime.now(timezone.utc) - ready_at).total_seconds()
+            QUEUE_WAIT.observe(max(0.0, waited))
+
         delay = 0.0
+        started = time.perf_counter()
         try:
             job.result = TASKS[job.type](job.payload, job.id)
             job.error = None
@@ -77,7 +89,9 @@ def process(job_id: str) -> tuple[str, float]:
                 job.status = "retrying"
                 outcome = "retry"
                 delay = backoff_delay(job.attempts)
+        JOB_DURATION.labels(job.type).observe(time.perf_counter() - started)
         db.commit()
+        JOBS_FINISHED.labels(job.type, outcome).inc()
 
         if outcome == "retry":
             log.warning("%s failed (%s); retrying in %.1fs", job.id, job.error, delay)
@@ -131,6 +145,11 @@ def main() -> None:
             break
         except OperationalError:
             time.sleep(1)
+
+    try:
+        start_http_server(METRICS_PORT)  # Prometheus scrapes this
+    except OSError:
+        log.warning("could not start metrics server on port %d", METRICS_PORT)
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)

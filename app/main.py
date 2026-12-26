@@ -5,12 +5,20 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import DEAD_KEY, RATE_LIMIT_BURST, RATE_LIMIT_PER_SECOND
+from app.collectors import QueueDepthCollector
 from app.db import Base, engine, get_db
+from app.metrics import (
+    HTTP_DURATION,
+    HTTP_REQUESTS,
+    JOBS_SUBMITTED,
+    RATE_LIMITED,
+)
 from app.models import Job
 from app.ratelimit import check_rate_limit
 from app.redis_queue import enqueue, enqueue_at, r
@@ -35,6 +43,28 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Job Queue", lifespan=lifespan)
 
+REGISTRY.register(QueueDepthCollector())  # queue sizes, read on every scrape
+
+
+@app.middleware("http")
+async def record_http_metrics(request: Request, call_next):
+    if request.url.path == "/metrics":
+        return await call_next(request)
+    started = time.perf_counter()
+    response = await call_next(request)
+    # Label by the route pattern ("/jobs/{job_id}"), not the raw URL, so
+    # millions of different job ids don't create millions of time series.
+    route = request.scope.get("route")
+    path = route.path if route else "unmatched"
+    HTTP_DURATION.labels(request.method, path).observe(time.perf_counter() - started)
+    HTTP_REQUESTS.labels(request.method, path, str(response.status_code)).inc()
+    return response
+
+
+@app.get("/metrics", include_in_schema=False)
+def metrics_endpoint():
+    return Response(generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
+
 
 @app.get("/health")
 def health():
@@ -58,6 +88,7 @@ def _enforce_rate_limit(
         "X-RateLimit-Remaining": str(decision.remaining),
     }
     if not decision.allowed:
+        RATE_LIMITED.inc()
         headers["Retry-After"] = str(max(1, math.ceil(decision.retry_after)))
         raise HTTPException(429, "rate limit exceeded", headers=headers)
     response.headers.update(headers)
@@ -139,6 +170,8 @@ def submit_job(
         if existing is None:
             raise
         return _replay(existing, body, response)
+
+    JOBS_SUBMITTED.labels(job.priority).inc()
 
     # 2. then enqueue only the id; payload lives in Postgres.
     # Known gap: if this push fails, the job stays 'queued' but is never
