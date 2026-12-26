@@ -6,9 +6,16 @@ import time
 import redis
 from sqlalchemy.exc import OperationalError
 
-from app.config import LEASE_SECONDS, MAX_ATTEMPTS, POLL_INTERVAL, REAP_INTERVAL
+from app.config import (
+    LEASE_SECONDS,
+    MAX_ATTEMPTS,
+    POLL_INTERVAL,
+    REAP_INTERVAL,
+    RECONCILE_INTERVAL,
+)
 from app.db import Base, SessionLocal, engine
 from app.models import Job
+from app.reconciler import reconcile
 from app.redis_queue import (
     bury,
     claim,
@@ -130,8 +137,17 @@ def main() -> None:
     log.info("worker started (lease %.0fs, max attempts %d)", LEASE_SECONDS, MAX_ATTEMPTS)
 
     last_reap = 0.0
+    last_reconcile = 0.0
     while running:
         promote_due()  # cheap: moves retries whose wait is over
+        if time.monotonic() - last_reconcile >= RECONCILE_INTERVAL:
+            try:
+                lost = reconcile()
+                if lost:
+                    log.warning("reconciler re-queued %d lost job(s): %s", len(lost), lost)
+            except Exception:  # noqa: BLE001
+                log.exception("reconciler failed")  # never let it kill the worker
+            last_reconcile = time.monotonic()
         if time.monotonic() - last_reap >= REAP_INTERVAL:
             recovered = reap_expired()
             if recovered:

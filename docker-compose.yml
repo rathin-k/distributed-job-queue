@@ -40,6 +40,8 @@ services:
       REAP_INTERVAL: "2"
       MAX_ATTEMPTS: "3"
       BACKOFF_BASE: "2"     # retries wait about 2s, 4s, ... so you can watch them
+      RECONCILE_INTERVAL: "5"   # short on purpose for the demo
+      RECONCILE_GRACE: "10"
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

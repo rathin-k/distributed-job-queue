@@ -101,3 +101,34 @@ def was_done(job_id: str, step: str) -> bool:
 
 def mark_done(job_id: str, step: str, ttl_seconds: int = 86400) -> None:
     r.set(f"done:{job_id}:{step}", 1, ex=ttl_seconds)
+
+
+# ---- Reconciler support ---------------------------------------------------
+
+# Given ids that Postgres says are still active, push back onto the queue the
+# ones Redis has lost track of (not queued, not leased, not waiting to retry).
+# One script = one atomic step, so two reconcilers can never both re-enqueue.
+REQUEUE_MISSING_LUA = """
+local in_queue = {}
+for _, id in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+  in_queue[id] = true
+end
+local requeued = {}
+for _, id in ipairs(ARGV) do
+  if not in_queue[id]
+     and not redis.call('ZSCORE', KEYS[2], id)
+     and not redis.call('ZSCORE', KEYS[3], id) then
+    redis.call('LPUSH', KEYS[1], id)
+    table.insert(requeued, id)
+  end
+end
+return requeued
+"""
+
+_requeue_missing = r.register_script(REQUEUE_MISSING_LUA)
+
+
+def requeue_missing(job_ids: list[str]) -> list[str]:
+    if not job_ids:
+        return []
+    return _requeue_missing(keys=[QUEUE_KEY, LEASES_KEY, DELAYED_KEY], args=job_ids)

@@ -1,5 +1,6 @@
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 from app.config import (
     BACKOFF_BASE,
@@ -12,11 +13,12 @@ from app.config import (
     QUEUE_KEY,
 )
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from app.db import SessionLocal
 from app.main import app, r
 from app.models import Job
+from app.reconciler import reconcile
 from app.redis_queue import claim, enqueue, extend_lease, promote_due, reap_expired
 from app.retry import backoff_delay
 from app.worker import run_job
@@ -360,3 +362,95 @@ def test_rerun_of_a_finished_effect_is_skipped(client):
     again = client.get(f"/jobs/{job_id}").json()
     assert again["attempts"] == 2  # it did run twice...
     assert again["result"]["skipped_duplicate"] is True  # ...but sent no 2nd email
+
+
+# ---- Reconciler -----------------------------------------------------------
+
+def age_jobs(seconds: int = 120) -> None:
+    """Make every job look like it was last touched `seconds` ago."""
+    with SessionLocal() as db:
+        db.execute(
+            update(Job).values(
+                updated_at=datetime.now(timezone.utc) - timedelta(seconds=seconds)
+            )
+        )
+        db.commit()
+
+
+def test_job_lost_before_enqueue_is_recovered(client):
+    job_id = submit(client).json()["id"]
+    r.delete(QUEUE_KEY)  # API crashed after saving, before enqueueing
+    age_jobs()
+
+    assert reconcile(grace_seconds=60) == [job_id]
+    assert r.lrange(QUEUE_KEY, 0, -1) == [job_id]
+
+    run_one_job()
+    assert client.get(f"/jobs/{job_id}").json()["status"] == "succeeded"
+
+
+def test_recent_job_is_left_alone(client):
+    submit(client)
+    r.delete(QUEUE_KEY)  # looks lost, but it is brand new: give it time
+    assert reconcile(grace_seconds=60) == []
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_job_still_in_queue_is_not_duplicated(client):
+    submit(client)
+    age_jobs()
+    assert reconcile(grace_seconds=60) == []
+    assert r.llen(QUEUE_KEY) == 1
+
+
+def test_job_held_by_a_worker_is_not_requeued(client):
+    submit(client)
+    claim()
+    age_jobs()
+    assert reconcile(grace_seconds=60) == []
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_job_waiting_to_retry_is_not_requeued(client):
+    submit(client, type="fail_demo", payload={})
+    run_one_job()  # fails once and waits in the delayed set
+    age_jobs()
+    assert reconcile(grace_seconds=60) == []
+
+
+def test_lost_retry_is_recovered(client):
+    job_id = submit(client, type="fail_demo", payload={}).json()["id"]
+    run_one_job()
+    r.delete(DELAYED_KEY)  # Redis forgot the scheduled retry
+    age_jobs()
+
+    assert reconcile(grace_seconds=60) == [job_id]
+    assert r.lrange(QUEUE_KEY, 0, -1) == [job_id]
+
+
+def test_finished_and_dead_jobs_are_ignored(client):
+    submit(client)
+    run_one_job()  # succeeded
+    make_dead_job(client)  # dead
+    age_jobs()
+    assert reconcile(grace_seconds=60) == []
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_a_lost_job_is_requeued_only_once(client):
+    job_id = submit(client).json()["id"]
+    r.delete(QUEUE_KEY)
+    age_jobs()
+
+    assert reconcile(grace_seconds=60) == [job_id]
+    assert reconcile(grace_seconds=60) == []  # now it is in the queue again
+    assert r.llen(QUEUE_KEY) == 1
+
+
+def test_everything_is_recovered_after_redis_loses_all_data(client):
+    ids = {submit(client).json()["id"] for _ in range(5)}
+    r.flushdb()  # Redis restarts empty
+    age_jobs()
+
+    assert set(reconcile(grace_seconds=60)) == ids
+    assert set(r.lrange(QUEUE_KEY, 0, -1)) == ids

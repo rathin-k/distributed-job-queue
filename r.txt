@@ -6,3 +6,14 @@ worker-2 exited with code 137
 worker-1  | 2026-12-25 09:12:51,206 worker requeued 1 expired job(s): ['4e0849c6-4a66-4d59-956c-9cdf3e55c5d7']
 worker-1  | 2026-12-25 09:12:51,216 worker running 4e0849c6-4a66-4d59-956c-9cdf3e55c5d7 (sleep_demo), attempt 2
 worker-1  | 2026-12-25 09:13:51,220 worker 4e0849c6-4a66-4d59-956c-9cdf3e55c5d7 -> succeeded
+
+PS E:\jobqueue> docker compose logs -f worker       
+worker-2  | 2026-12-26 09:03:22,366 worker worker started (lease 10s, max attempts 3)
+worker-2  | 2026-12-26 09:03:22,383 worker shutdown requested
+worker-2  | 2026-12-26 09:04:41,766 worker worker started (lease 10s, max attempts 3)
+worker-1  | 2026-12-26 09:03:22,201 worker worker started (lease 10s, max attempts 3)
+worker-1  | 2026-12-26 09:03:22,383 worker shutdown requested
+worker-1  | 2026-12-26 09:04:41,663 worker worker started (lease 10s, max attempts 3)
+worker-1  | 2026-12-26 09:04:41,686 worker reconciler re-queued 1 lost job(s): ['fd1eeb50-251e-4d58-b54e-db9958345c7b']
+worker-1  | 2026-12-26 09:04:41,695 worker running fd1eeb50-251e-4d58-b54e-db9958345c7b (send_email), attempt 1/3
+worker-1  | 2026-12-26 09:04:42,702 worker fd1eeb50-251e-4d58-b54e-db9958345c7b -> succeeded
