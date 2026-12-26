@@ -15,12 +15,14 @@ from app.config import (
     QUEUE_KEY,
     QUEUE_LOW,
 )
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 
 from app.db import SessionLocal
 from app.main import app, r
 from app.models import Job
+from app.ratelimit import bucket_key
 from app.reconciler import reconcile
 from app.redis_queue import claim, enqueue, extend_lease, promote_due, reap_expired
 from app.retry import backoff_delay
@@ -624,3 +626,133 @@ def test_lost_scheduled_job_is_rescheduled_not_run_early(client):
     assert reconcile(grace_seconds=60) == [job_id]
     assert r.llen(QUEUE_KEY) == 0  # NOT queued to run now
     assert r.zscore(DELAYED_KEY, job_id) > time.time() + 3000  # back on schedule
+
+
+# ---- Rate limiting --------------------------------------------------------
+
+@pytest.fixture
+def limit(monkeypatch):
+    """Set a small rate limit for one test."""
+    def _set(burst, per_second):
+        monkeypatch.setattr("app.main.RATE_LIMIT_BURST", burst)
+        monkeypatch.setattr("app.main.RATE_LIMIT_PER_SECOND", per_second)
+    return _set
+
+
+def submit_as(client, who, **extra):
+    return client.post(
+        "/jobs",
+        json={"type": "send_email", "payload": {"to": "a@b.com"}, **extra},
+        headers={"X-Client-Id": who},
+    )
+
+
+def test_requests_within_the_burst_are_allowed(client, limit):
+    limit(3, 1)
+    remaining = []
+    for _ in range(3):
+        resp = submit_as(client, "alice")
+        assert resp.status_code == 202
+        remaining.append(resp.headers["X-RateLimit-Remaining"])
+
+    assert remaining == ["2", "1", "0"]
+    assert resp.headers["X-RateLimit-Limit"] == "3"
+
+
+def test_request_over_the_limit_gets_429_and_creates_no_job(client, limit):
+    limit(3, 0.001)  # almost no refill during the test
+    for _ in range(3):
+        assert submit_as(client, "alice").status_code == 202
+
+    resp = submit_as(client, "alice")
+
+    assert resp.status_code == 429
+    assert int(resp.headers["Retry-After"]) >= 1
+    assert resp.headers["X-RateLimit-Remaining"] == "0"
+    assert count_jobs() == 3
+    assert r.llen(QUEUE_KEY) == 3
+
+
+def test_retry_after_matches_the_refill_rate(client, limit):
+    limit(1, 0.5)  # one token every 2 seconds
+    assert submit_as(client, "alice").status_code == 202
+    resp = submit_as(client, "alice")
+    assert resp.status_code == 429
+    assert resp.headers["Retry-After"] == "2"
+
+
+def test_tokens_refill_as_time_passes(client, limit):
+    limit(2, 1)
+    assert submit_as(client, "alice").status_code == 202
+    assert submit_as(client, "alice").status_code == 202
+    assert submit_as(client, "alice").status_code == 429
+
+    # Pretend 3 seconds passed by moving the bucket's clock back.
+    key = bucket_key("alice")
+    r.hset(key, "ts", float(r.hget(key, "ts")) - 3)
+
+    assert submit_as(client, "alice").status_code == 202
+
+
+def test_bucket_never_holds_more_than_the_burst(client, limit):
+    limit(3, 1)
+    assert submit_as(client, "alice").status_code == 202
+    key = bucket_key("alice")
+    r.hset(key, "ts", float(r.hget(key, "ts")) - 1000)  # a very long idle time
+
+    resp = submit_as(client, "alice")
+    assert resp.headers["X-RateLimit-Remaining"] == "2"  # 3 minus this request
+
+
+def test_each_client_has_its_own_bucket(client, limit):
+    limit(2, 0.001)
+    assert submit_as(client, "alice").status_code == 202
+    assert submit_as(client, "alice").status_code == 202
+    assert submit_as(client, "alice").status_code == 429
+
+    assert submit_as(client, "bob").status_code == 202  # unaffected
+
+
+def test_clients_without_an_id_are_limited_by_address(client, limit):
+    limit(2, 0.001)
+    assert submit(client).status_code == 202
+    assert submit(client).status_code == 202
+    assert submit(client).status_code == 429
+
+
+def test_reading_jobs_is_not_rate_limited(client, limit):
+    limit(1, 0.001)
+    job_id = submit_as(client, "alice").json()["id"]
+    assert submit_as(client, "alice").status_code == 429
+
+    for _ in range(5):
+        assert client.get(f"/jobs/{job_id}").status_code == 200
+
+
+def test_bucket_expires_so_idle_clients_cost_no_memory(client, limit):
+    limit(10, 5)
+    submit_as(client, "alice")
+    ttl = r.ttl(bucket_key("alice"))
+    assert 0 < ttl <= 10 / 5 + 1  # gone shortly after the bucket would be full
+
+
+def test_concurrent_requests_cannot_overspend_the_bucket(client, limit):
+    limit(5, 0.001)
+    n = 20
+    barrier = threading.Barrier(n)
+    statuses = []
+
+    def send():
+        local = TestClient(app)
+        barrier.wait()
+        statuses.append(submit_as(local, "alice").status_code)
+
+    threads = [threading.Thread(target=send) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert statuses.count(202) == 5  # exactly the burst, never more
+    assert statuses.count(429) == n - 5
+    assert count_jobs() == 5

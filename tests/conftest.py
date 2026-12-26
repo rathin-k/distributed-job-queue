@@ -6,6 +6,9 @@ os.environ.setdefault(
     "DATABASE_URL", "postgresql+psycopg2://jobs:jobs@localhost:5432/jobs_test"
 )
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/1")
+# Most tests submit many jobs quickly; the rate-limit tests set their own limits.
+os.environ.setdefault("RATE_LIMIT_BURST", "100000")
+os.environ.setdefault("RATE_LIMIT_PER_SECOND", "100000")
 
 # Safety: never run destructive test cleanup against dev data.
 assert os.environ["DATABASE_URL"].endswith("/jobs_test"), "not a test database"

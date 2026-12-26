@@ -26,6 +26,8 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg2://jobs:jobs@postgres:5432/jobs
       REDIS_URL: redis://redis:6379/0
+      RATE_LIMIT_BURST: "10"      # per client; raise these for load testing
+      RATE_LIMIT_PER_SECOND: "2"
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

@@ -25,3 +25,8 @@ BACKOFF_MAX = float(os.getenv("BACKOFF_MAX", "60"))  # seconds
 
 RECONCILE_INTERVAL = float(os.getenv("RECONCILE_INTERVAL", "30"))  # how often to check
 RECONCILE_GRACE = float(os.getenv("RECONCILE_GRACE", "60"))  # ignore jobs younger than this
+
+# Rate limit for job submissions: each client may burst up to RATE_LIMIT_BURST
+# requests, then is limited to RATE_LIMIT_PER_SECOND on average.
+RATE_LIMIT_BURST = int(os.getenv("RATE_LIMIT_BURST", "20"))
+RATE_LIMIT_PER_SECOND = float(os.getenv("RATE_LIMIT_PER_SECOND", "5"))

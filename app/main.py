@@ -1,16 +1,18 @@
+import math
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from app.config import DEAD_KEY
+from app.config import DEAD_KEY, RATE_LIMIT_BURST, RATE_LIMIT_PER_SECOND
 from app.db import Base, engine, get_db
 from app.models import Job
+from app.ratelimit import check_rate_limit
 from app.redis_queue import enqueue, enqueue_at, r
 from app.schemas import JobCreate, JobOut
 from app.tasks import TASKS
@@ -38,6 +40,27 @@ app = FastAPI(title="Job Queue", lifespan=lifespan)
 def health():
     r.ping()
     return {"status": "ok"}
+
+
+def _enforce_rate_limit(
+    request: Request, response: Response, client_header: str | None
+) -> None:
+    """Spend one token for this client, or refuse with 429.
+
+    Clients are told apart by the X-Client-Id header, falling back to their IP.
+    The header is self-declared, so this protects the queue from accidents and
+    runaway clients, not from attackers; real systems key it on a login/API key.
+    """
+    client = client_header or (request.client.host if request.client else "unknown")
+    decision = check_rate_limit(client[:64], RATE_LIMIT_BURST, RATE_LIMIT_PER_SECOND)
+    headers = {
+        "X-RateLimit-Limit": str(RATE_LIMIT_BURST),
+        "X-RateLimit-Remaining": str(decision.remaining),
+    }
+    if not decision.allowed:
+        headers["Retry-After"] = str(max(1, math.ceil(decision.retry_after)))
+        raise HTTPException(429, "rate limit exceeded", headers=headers)
+    response.headers.update(headers)
 
 
 def _find_by_key(db: Session, key: str) -> Job | None:
@@ -77,10 +100,14 @@ def _run_at_timestamp(body: JobCreate) -> float | None:
 @app.post("/jobs", response_model=JobOut, status_code=202)
 def submit_job(
     body: JobCreate,
+    request: Request,
     response: Response,
     db: Session = Depends(get_db),
     idempotency_key: str | None = Header(default=None),
+    x_client_id: str | None = Header(default=None),
 ):
+    _enforce_rate_limit(request, response, x_client_id)
+
     if body.type not in TASKS:
         raise HTTPException(400, f"unknown job type: {body.type}")
     if idempotency_key is not None and not (0 < len(idempotency_key) <= MAX_KEY_LENGTH):
