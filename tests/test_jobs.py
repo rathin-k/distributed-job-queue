@@ -10,7 +10,10 @@ from app.config import (
     LEASE_SECONDS,
     LEASES_KEY,
     MAX_ATTEMPTS,
+    PRIORITY_KEY,
+    QUEUE_HIGH,
     QUEUE_KEY,
+    QUEUE_LOW,
 )
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
@@ -24,9 +27,10 @@ from app.retry import backoff_delay
 from app.worker import run_job
 
 
-def submit(client, type="send_email", payload=None):
+def submit(client, type="send_email", payload=None, **extra):
     return client.post(
-        "/jobs", json={"type": type, "payload": payload or {"to": "a@b.com"}}
+        "/jobs",
+        json={"type": type, "payload": payload or {"to": "a@b.com"}, **extra},
     )
 
 
@@ -454,3 +458,169 @@ def test_everything_is_recovered_after_redis_loses_all_data(client):
 
     assert set(reconcile(grace_seconds=60)) == ids
     assert set(r.lrange(QUEUE_KEY, 0, -1)) == ids
+
+
+# ---- Priorities -----------------------------------------------------------
+
+def test_priority_is_stored_and_routes_to_its_own_queue(client):
+    body = submit(client, priority="high").json()
+    assert body["priority"] == "high"
+    assert r.lrange(QUEUE_HIGH, 0, -1) == [body["id"]]
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_priority_defaults_to_normal(client):
+    body = submit(client).json()
+    assert body["priority"] == "normal"
+    assert r.lrange(QUEUE_KEY, 0, -1) == [body["id"]]
+
+
+def test_invalid_priority_is_rejected(client):
+    assert submit(client, priority="urgent").status_code == 422
+
+
+def test_high_priority_job_jumps_the_line(client):
+    a = submit(client).json()["id"]
+    b = submit(client).json()["id"]
+    h = submit(client, priority="high").json()["id"]
+
+    assert [claim(), claim(), claim()] == [h, a, b]
+
+
+def test_low_priority_job_runs_last(client):
+    low = submit(client, priority="low").json()["id"]
+    normal = submit(client).json()["id"]
+
+    assert [claim(), claim()] == [normal, low]
+
+
+def test_same_priority_jobs_stay_first_in_first_out(client):
+    ids = [submit(client, priority="high").json()["id"] for _ in range(3)]
+    assert [claim(), claim(), claim()] == ids
+
+
+def test_retry_goes_back_to_the_jobs_own_queue(client):
+    job_id = submit(client, type="fail_demo", payload={}, priority="high").json()["id"]
+    run_one_job()
+    make_due_and_promote(job_id)
+
+    assert r.lrange(QUEUE_HIGH, 0, -1) == [job_id]
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_recovered_job_returns_to_its_own_queue(client):
+    job_id = submit(client, priority="high").json()["id"]
+    claim()
+    r.zadd(LEASES_KEY, {job_id: time.time() - 1})
+
+    assert reap_expired() == [job_id]
+    assert r.lrange(QUEUE_HIGH, 0, -1) == [job_id]
+    assert r.llen(QUEUE_KEY) == 0
+
+
+def test_reconciler_restores_the_right_priority(client):
+    job_id = submit(client, priority="low").json()["id"]
+    r.flushdb()  # Redis loses everything, including its priority record
+    age_jobs()
+
+    assert reconcile(grace_seconds=60) == [job_id]
+    assert r.lrange(QUEUE_LOW, 0, -1) == [job_id]
+
+
+def test_priority_record_is_cleaned_up_after_success(client):
+    job_id = submit(client, priority="high").json()["id"]
+    assert r.hget(PRIORITY_KEY, job_id) == "high"
+    run_one_job()
+    assert r.hget(PRIORITY_KEY, job_id) is None
+
+
+def test_requeued_dead_job_keeps_its_priority(client):
+    job_id = submit(client, type="fail_demo", payload={}, priority="high").json()["id"]
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        run_one_job()
+        if attempt < MAX_ATTEMPTS:
+            make_due_and_promote(job_id)
+
+    client.post(f"/jobs/{job_id}/requeue")
+    assert r.lrange(QUEUE_HIGH, 0, -1) == [job_id]
+
+
+def test_same_key_with_different_priority_is_a_conflict(client):
+    headers = {"Idempotency-Key": "p-1"}
+    body = {"type": "send_email", "payload": {"to": "a@b.com"}}
+    assert client.post("/jobs", json=body, headers=headers).status_code == 202
+    again = client.post("/jobs", json={**body, "priority": "high"}, headers=headers)
+    assert again.status_code == 409
+
+
+# ---- Delayed jobs ---------------------------------------------------------
+
+def test_delayed_job_waits_then_runs(client):
+    resp = submit(client, delay_seconds=60)
+    job = resp.json()
+    assert resp.status_code == 202
+    assert job["status"] == "scheduled"
+    assert job["run_at"] is not None
+    assert r.llen(QUEUE_KEY) == 0  # not runnable yet
+    assert r.zscore(DELAYED_KEY, job["id"]) > time.time() + 55
+    assert claim() is None
+    assert promote_due() == []
+
+    make_due_and_promote(job["id"])  # time passes...
+    run_one_job()
+    assert client.get(f"/jobs/{job['id']}").json()["status"] == "succeeded"
+
+
+def test_job_can_be_scheduled_for_a_specific_time(client):
+    run_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    job = submit(client, run_at=run_at.isoformat()).json()
+
+    assert job["status"] == "scheduled"
+    assert abs(r.zscore(DELAYED_KEY, job["id"]) - run_at.timestamp()) < 2
+
+
+def test_run_at_without_a_timezone_is_treated_as_utc(client):
+    run_at = datetime.now(timezone.utc) + timedelta(hours=1)
+    naive = run_at.replace(tzinfo=None).isoformat()
+    job = submit(client, run_at=naive).json()
+    assert abs(r.zscore(DELAYED_KEY, job["id"]) - run_at.timestamp()) < 2
+
+
+def test_run_at_in_the_past_runs_immediately(client):
+    past = datetime.now(timezone.utc) - timedelta(hours=1)
+    job = submit(client, run_at=past.isoformat()).json()
+
+    assert job["status"] == "queued"
+    assert job["run_at"] is None
+    assert r.lrange(QUEUE_KEY, 0, -1) == [job["id"]]
+
+
+def test_delay_and_run_at_together_are_rejected(client):
+    run_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    assert submit(client, delay_seconds=5, run_at=run_at).status_code == 422
+
+
+def test_negative_delay_is_rejected(client):
+    assert submit(client, delay_seconds=-1).status_code == 422
+
+
+def test_delayed_job_keeps_its_priority(client):
+    job_id = submit(client, delay_seconds=60, priority="high").json()["id"]
+    make_due_and_promote(job_id)
+    assert r.lrange(QUEUE_HIGH, 0, -1) == [job_id]
+
+
+def test_scheduled_job_that_is_waiting_is_left_alone_by_reconciler(client):
+    submit(client, delay_seconds=3600)
+    age_jobs()
+    assert reconcile(grace_seconds=60) == []
+
+
+def test_lost_scheduled_job_is_rescheduled_not_run_early(client):
+    job_id = submit(client, delay_seconds=3600).json()["id"]
+    r.flushdb()  # Redis forgets the schedule
+    age_jobs()
+
+    assert reconcile(grace_seconds=60) == [job_id]
+    assert r.llen(QUEUE_KEY) == 0  # NOT queued to run now
+    assert r.zscore(DELAYED_KEY, job_id) > time.time() + 3000  # back on schedule

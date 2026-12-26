@@ -21,7 +21,9 @@ class Job(Base):
     idempotency_key: Mapped[str | None] = mapped_column(
         String(128), unique=True, nullable=True
     )
-    # queued | running | retrying | succeeded | dead
+    priority: Mapped[str] = mapped_column(String(8), default="normal")  # high|normal|low
+    run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # queued | scheduled | running | retrying | succeeded | dead
     status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0)
     result: Mapped[dict | None] = mapped_column(JSON, nullable=True)

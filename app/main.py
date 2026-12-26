@@ -1,6 +1,7 @@
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from sqlalchemy import select
@@ -10,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import DEAD_KEY
 from app.db import Base, engine, get_db
 from app.models import Job
-from app.redis_queue import enqueue, r
+from app.redis_queue import enqueue, enqueue_at, r
 from app.schemas import JobCreate, JobOut
 from app.tasks import TASKS
 
@@ -45,13 +46,32 @@ def _find_by_key(db: Session, key: str) -> Job | None:
 
 def _replay(existing: Job, body: JobCreate, response: Response) -> Job:
     """Same key seen before: return the original job instead of a new one."""
-    if existing.type != body.type or existing.payload != body.payload:
+    if (
+        existing.type != body.type
+        or existing.payload != body.payload
+        or existing.priority != body.priority
+    ):
         raise HTTPException(
             409, "Idempotency-Key was already used with a different request"
         )
     response.status_code = 200  # 200 (not 202) signals "nothing new was created"
     response.headers["Idempotent-Replayed"] = "true"
     return existing
+
+
+def _run_at_timestamp(body: JobCreate) -> float | None:
+    """Unix time the job should run at, or None if it should run now."""
+    now = time.time()
+    if body.delay_seconds is not None:
+        ts = now + body.delay_seconds
+    elif body.run_at is not None:
+        run_at = body.run_at
+        if run_at.tzinfo is None:  # no timezone given: treat as UTC
+            run_at = run_at.replace(tzinfo=timezone.utc)
+        ts = run_at.timestamp()
+    else:
+        return None
+    return ts if ts > now else None  # a time in the past means "now"
 
 
 @app.post("/jobs", response_model=JobOut, status_code=202)
@@ -71,11 +91,15 @@ def submit_job(
         if existing is not None:
             return _replay(existing, body, response)
 
+    run_ts = _run_at_timestamp(body)
     job = Job(
         id=str(uuid.uuid4()),
         type=body.type,
         payload=body.payload,
+        priority=body.priority,
         idempotency_key=idempotency_key,
+        status="scheduled" if run_ts else "queued",
+        run_at=datetime.fromtimestamp(run_ts, timezone.utc) if run_ts else None,
     )
     db.add(job)
     try:
@@ -92,7 +116,10 @@ def submit_job(
     # 2. then enqueue only the id; payload lives in Postgres.
     # Known gap: if this push fails, the job stays 'queued' but is never
     # picked up. A reconciler fixes that.
-    enqueue(job.id)
+    if run_ts:
+        enqueue_at(job.id, run_ts, job.priority)
+    else:
+        enqueue(job.id, job.priority)
     return job
 
 
@@ -132,5 +159,5 @@ def requeue_dead_job(job_id: str, db: Session = Depends(get_db)):
     db.commit()
 
     r.lrem(DEAD_KEY, 0, job.id)
-    enqueue(job.id)
+    enqueue(job.id, job.priority)
     return job

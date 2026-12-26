@@ -17,3 +17,19 @@ worker-1  | 2026-12-26 09:04:41,663 worker worker started (lease 10s, max attemp
 worker-1  | 2026-12-26 09:04:41,686 worker reconciler re-queued 1 lost job(s): ['fd1eeb50-251e-4d58-b54e-db9958345c7b']
 worker-1  | 2026-12-26 09:04:41,695 worker running fd1eeb50-251e-4d58-b54e-db9958345c7b (send_email), attempt 1/3
 worker-1  | 2026-12-26 09:04:42,702 worker fd1eeb50-251e-4d58-b54e-db9958345c7b -> succeeded
+
+PS E:\jobqueue> docker compose logs --since 1m worker
+worker-1  | 2026-12-26 09:28:54,269 worker worker started (lease 10s, max attempts 3)
+worker-1  | 2026-12-26 09:28:54,298 worker running 35f381ab-ce11-4166-95d8-20e0190ae689 (send_email, high priority), attempt 1/3
+worker-1  | 2026-12-26 09:28:55,304 worker 35f381ab-ce11-4166-95d8-20e0190ae689 -> succeeded
+worker-1  | 2026-12-26 09:28:55,308 worker running 102f4d4f-f230-42e1-bada-e9dd76abad62 (send_email, normal priority), attempt 1/3
+worker-1  | 2026-12-26 09:28:56,313 worker 102f4d4f-f230-42e1-bada-e9dd76abad62 -> succeeded
+worker-1  | 2026-12-26 09:28:56,317 worker running fc8542ff-5277-493e-b193-d10178ef8c0e (send_email, normal priority), attempt 1/3
+worker-1  | 2026-12-26 09:28:57,323 worker fc8542ff-5277-493e-b193-d10178ef8c0e -> succeeded
+worker-1  | 2026-12-26 09:28:57,326 worker running 37c8a82e-2e16-457f-9783-1e4f0b69a69b (send_email, normal priority), attempt 1/3
+worker-1  | 2026-12-26 09:28:58,331 worker 37c8a82e-2e16-457f-9783-1e4f0b69a69b -> succeeded
+PS E:\jobqueue> docker compose logs --since 1m worker
+PS E:\jobqueue> docker compose logs --since 1m worker
+worker-1  | 2026-12-26 09:32:53,015 worker running 66e269a0-b1ce-43cc-9f5e-80489d010829 (send_email, normal priority), attempt 1/3
+worker-1  | 2026-12-26 09:32:54,019 worker 66e269a0-b1ce-43cc-9f5e-80489d010829 -> succeeded
+PS E:\jobqueue> 

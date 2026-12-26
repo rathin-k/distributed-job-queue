@@ -12,22 +12,32 @@ from app.db import SessionLocal
 from app.models import Job
 from app.redis_queue import requeue_missing
 
-ACTIVE = ("queued", "running", "retrying")
+ACTIVE = ("queued", "scheduled", "running", "retrying")
 
 
 def reconcile(grace_seconds: float = RECONCILE_GRACE, batch: int = 500) -> list[str]:
-    """Re-enqueue active jobs that Redis has lost. Returns the ids re-queued.
+    """Re-enqueue active jobs that Redis has lost. Returns the ids restored.
 
     Only jobs untouched for `grace_seconds` are considered, so a job that is
     in the normal split-second gap between 'saved' and 'enqueued' is left alone.
+    Jobs scheduled for later go back to the delayed set, not the queue.
     """
     cutoff = datetime.now(timezone.utc) - timedelta(seconds=grace_seconds)
     with SessionLocal() as db:
         stmt = (
-            select(Job.id)
+            select(Job.id, Job.priority, Job.run_at)
             .where(Job.status.in_(ACTIVE), Job.updated_at < cutoff)
             .order_by(Job.updated_at)
             .limit(batch)
         )
-        candidates = list(db.scalars(stmt))
+        rows = db.execute(stmt).all()
+
+    candidates = []
+    for job_id, priority, run_at in rows:
+        ts: float | str = ""
+        if run_at is not None:
+            if run_at.tzinfo is None:  # some databases drop the timezone
+                run_at = run_at.replace(tzinfo=timezone.utc)
+            ts = run_at.timestamp()
+        candidates.append((job_id, priority or "normal", ts))
     return requeue_missing(candidates)

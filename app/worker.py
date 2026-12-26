@@ -58,8 +58,8 @@ def process(job_id: str) -> tuple[str, float]:
         job.attempts += 1
         db.commit()
         log.info(
-            "running %s (%s), attempt %d/%d",
-            job.id, job.type, job.attempts, MAX_ATTEMPTS,
+            "running %s (%s, %s priority), attempt %d/%d",
+            job.id, job.type, job.priority, job.attempts, MAX_ATTEMPTS,
         )
 
         delay = 0.0

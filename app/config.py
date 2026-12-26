@@ -5,7 +5,12 @@ DATABASE_URL = os.getenv(
 )
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
-QUEUE_KEY = "queue:default"  # list: ids waiting to run
+QUEUE_HIGH = "queue:high"  # lists: ids waiting to run, one per priority
+QUEUE_KEY = "queue:default"  # normal priority
+QUEUE_LOW = "queue:low"
+QUEUE_ORDER = [QUEUE_HIGH, QUEUE_KEY, QUEUE_LOW]  # workers claim in this order
+QUEUE_BY_PRIORITY = {"high": QUEUE_HIGH, "normal": QUEUE_KEY, "low": QUEUE_LOW}
+PRIORITY_KEY = "job:priority"  # hash: id -> priority, so retries/recovery know where to go
 LEASES_KEY = "leases"  # sorted set: id -> time its lease expires
 DELAYED_KEY = "delayed"  # sorted set: id -> time it should be retried
 DEAD_KEY = "queue:dead"  # list: dead-letter queue
